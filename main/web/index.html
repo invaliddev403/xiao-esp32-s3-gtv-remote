@@ -354,6 +354,8 @@
 
     const keyboard = {ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right',Enter:'ok',Escape:'back',Backspace:'back',Home:'home',' ':'play_pause','+':'volume_up','=':'volume_up','-':'volume_down',m:'mute',M:'mute'};
     document.addEventListener('keydown', event => {
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable || target.matches('input, textarea, select'))) return;
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
       const key = keyboard[event.key];
       if (!key) return;
