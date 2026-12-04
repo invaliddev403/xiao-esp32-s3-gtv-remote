@@ -50,8 +50,9 @@ static uint16_t peer_conn_id;
 static uint16_t gap_start_handle;
 static uint16_t gap_end_handle;
 static esp_bd_addr_t target_address;
-static esp_ble_addr_type_t target_address_type = BLE_ADDR_TYPE_PUBLIC;
 static bool target_address_valid;
+static esp_bd_addr_t filter_address;
+static esp_ble_addr_type_t filter_address_type = BLE_ADDR_TYPE_PUBLIC;
 static bool manual_disconnect;
 static bool pairing_only;
 static enum {
@@ -238,12 +239,26 @@ static void load_device_name(const uint8_t *address, char name[64])
     nvs_close(nvs);
 }
 
+static bool target_uses_resolvable_address(void)
+{
+    return target_address_valid &&
+           (filter_address_type == BLE_ADDR_TYPE_RPA_PUBLIC ||
+            filter_address_type == BLE_ADDR_TYPE_RPA_RANDOM ||
+            (filter_address[0] & 0xC0) == 0x40);
+}
+
+static bool rejected_by_software_target_filter(const uint8_t *address)
+{
+    return target_uses_resolvable_address() &&
+           memcmp(address, filter_address, ESP_BD_ADDR_LEN) != 0;
+}
+
 static esp_err_t start_advertising(void)
 {
     if (manual_disconnect || whitelist_state != WHITELIST_IDLE) {
         return ESP_OK;
     }
-    advertising_parameters.adv_filter_policy = target_address_valid
+    advertising_parameters.adv_filter_policy = target_address_valid && !target_uses_resolvable_address()
                                                    ? ADV_FILTER_ALLOW_SCAN_ANY_CON_WLST
                                                    : ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
     return esp_ble_gap_start_advertising(&advertising_parameters);
@@ -287,6 +302,11 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
         peer_conn_id = param->connect.conn_id;
         memcpy(peer_address, param->connect.remote_bda, ESP_BD_ADDR_LEN);
         peer_address_valid = true;
+        if (rejected_by_software_target_filter(peer_address)) {
+            ESP_LOGI(tag, "Rejecting unselected host");
+            esp_ble_gap_disconnect(peer_address);
+            break;
+        }
         if (pairing_only && is_bonded_device(peer_address)) {
             ESP_LOGI(tag, "Rejecting bonded host before pairing negotiation");
             esp_ble_gap_disconnect(peer_address);
@@ -376,13 +396,10 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
         break;
     case ESP_GAP_BLE_SEC_REQ_EVT:
         esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr,
-                                 !pairing_only || !is_bonded_device(param->ble_security.ble_req.bd_addr));
+                                 !rejected_by_software_target_filter(param->ble_security.ble_req.bd_addr) &&
+                                     (!pairing_only || !is_bonded_device(param->ble_security.ble_req.bd_addr)));
         break;
     case ESP_GAP_BLE_AUTH_CMPL_EVT:
-        if (pairing_only && is_bonded_device(param->ble_security.auth_cmpl.bd_addr)) {
-            esp_ble_gap_disconnect(param->ble_security.auth_cmpl.bd_addr);
-            break;
-        }
         memcpy(peer_address, param->ble_security.auth_cmpl.bd_addr, ESP_BD_ADDR_LEN);
         peer_address_valid = true;
         pairing_failed = !param->ble_security.auth_cmpl.success;
@@ -393,10 +410,10 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
         if (whitelist_state == WHITELIST_CLEARING && !failed && target_address_valid) {
             whitelist_state = WHITELIST_ADDING_TARGET;
             esp_ble_wl_addr_type_t whitelist_type =
-                target_address_type == BLE_ADDR_TYPE_PUBLIC || target_address_type == BLE_ADDR_TYPE_RPA_PUBLIC
+                filter_address_type == BLE_ADDR_TYPE_PUBLIC || filter_address_type == BLE_ADDR_TYPE_RPA_PUBLIC
                     ? BLE_ADDR_TYPE_PUBLIC
                     : BLE_ADDR_TYPE_RANDOM;
-            if (esp_ble_gap_update_whitelist(true, target_address, whitelist_type) == ESP_OK) {
+            if (esp_ble_gap_update_whitelist(true, filter_address, whitelist_type) == ESP_OK) {
                 break;
             }
             failed = true;
@@ -428,11 +445,6 @@ static void hid_event_handler(void *handler_args, esp_event_base_t base, int32_t
         start_advertising_when_ready();
         break;
     case ESP_HIDD_CONNECT_EVENT:
-        if (pairing_only && peer_address_valid && is_bonded_device(peer_address)) {
-            ESP_LOGI(tag, "Rejecting bonded host while pairing a new device");
-            esp_ble_gap_disconnect(peer_address);
-            break;
-        }
         pairing_only = false;
         if (command_queue) {
             xQueueReset(command_queue);
@@ -651,6 +663,12 @@ static void remote_task(void *argument)
 static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt_if,
                                 esp_ble_gatts_cb_param_t *param)
 {
+    if (event == ESP_GATTS_CONNECT_EVT &&
+        rejected_by_software_target_filter(param->connect.remote_bda)) {
+        ESP_LOGI(tag, "Rejecting unselected host before HID encryption setup");
+        esp_ble_gap_disconnect(param->connect.remote_bda);
+        return;
+    }
     if (event == ESP_GATTS_CONNECT_EVT && pairing_only &&
         is_bonded_device(param->connect.remote_bda)) {
         ESP_LOGI(tag, "Rejecting bonded host before HID encryption setup");
@@ -686,6 +704,7 @@ static esp_err_t bluetooth_init(void)
     ESP_RETURN_ON_ERROR(esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size, sizeof(key_size)), tag, "Key size configuration failed");
     ESP_RETURN_ON_ERROR(esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &key_distribution, sizeof(key_distribution)), tag, "Initiator key configuration failed");
     ESP_RETURN_ON_ERROR(esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &key_distribution, sizeof(key_distribution)), tag, "Responder key configuration failed");
+    ESP_RETURN_ON_ERROR(esp_ble_gap_config_local_privacy(true), tag, "Privacy configuration failed");
     ESP_RETURN_ON_ERROR(esp_ble_gattc_app_register(0x47), tag, "GATTC application registration failed");
     return ESP_OK;
 }
@@ -855,7 +874,17 @@ esp_err_t remote_connect_device(const uint8_t *address)
                             "Could not read bonded devices");
         for (int i = 0; i < count; i++) {
             if (memcmp(address, bonded[i].bd_addr, ESP_BD_ADDR_LEN) == 0) {
-                target_address_type = bonded[i].bd_addr_type;
+                memcpy(filter_address, bonded[i].bd_addr, ESP_BD_ADDR_LEN);
+                filter_address_type = bonded[i].bd_addr_type;
+                const esp_ble_pid_keys_t *identity = &bonded[i].bond_key.pid_key;
+                const esp_bd_addr_t empty_address = {0};
+                if ((bonded[i].bond_key.key_mask & ESP_BLE_ID_KEY_MASK) &&
+                    (identity->addr_type == BLE_ADDR_TYPE_PUBLIC ||
+                     identity->addr_type == BLE_ADDR_TYPE_RANDOM) &&
+                    memcmp(identity->static_addr, empty_address, ESP_BD_ADDR_LEN) != 0) {
+                    memcpy(filter_address, identity->static_addr, ESP_BD_ADDR_LEN);
+                    filter_address_type = identity->addr_type;
+                }
                 found = true;
                 break;
             }
