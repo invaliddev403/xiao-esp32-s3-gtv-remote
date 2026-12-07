@@ -210,6 +210,12 @@
         await request('/api/connect', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({address:device.address})});
         notify(`Connecting to ${device.name}…`);
         setTimeout(updateStatus, 500);
+        setTimeout(() => {
+          if (switchingAddress !== device.address) return;
+          switchingAddress = null;
+          renderDevices(savedDevices);
+          notify(`Could not connect to ${device.name}`);
+        }, 15000);
       } catch (error) {
         switchingAddress = null;
         renderDevices(savedDevices);
@@ -310,7 +316,7 @@
       connected = state.connected;
       activeDeviceName = state.peer_name;
       savedDevices = state.devices || [];
-      if (connected) switchingAddress = null;
+      if (connected && (!switchingAddress || savedDevices.some(device => device.active && device.address === switchingAddress))) switchingAddress = null;
       statusElement.classList.toggle('connected', connected);
       statusText.textContent = connected ? 'Connected' : (state.pairing_failed ? 'Pairing failed' : 'Not connected');
       document.getElementById('peer-name').textContent = connected ? state.peer_name : 'No active connection';

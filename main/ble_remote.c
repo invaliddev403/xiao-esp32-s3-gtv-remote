@@ -53,6 +53,7 @@ static esp_bd_addr_t target_address;
 static bool target_address_valid;
 static esp_bd_addr_t filter_address;
 static esp_ble_addr_type_t filter_address_type = BLE_ADDR_TYPE_PUBLIC;
+static bool whitelist_failed;
 static bool manual_disconnect;
 static bool pairing_only;
 static enum {
@@ -244,13 +245,14 @@ static bool target_uses_resolvable_address(void)
     return target_address_valid &&
            (filter_address_type == BLE_ADDR_TYPE_RPA_PUBLIC ||
             filter_address_type == BLE_ADDR_TYPE_RPA_RANDOM ||
-            (filter_address[0] & 0xC0) == 0x40);
+            (filter_address_type == BLE_ADDR_TYPE_RANDOM && (filter_address[0] & 0xC0) == 0x40));
 }
 
 static bool rejected_by_software_target_filter(const uint8_t *address)
 {
-    return target_uses_resolvable_address() &&
-           memcmp(address, filter_address, ESP_BD_ADDR_LEN) != 0;
+    return target_address_valid &&
+           memcmp(address, filter_address, ESP_BD_ADDR_LEN) != 0 &&
+           memcmp(address, target_address, ESP_BD_ADDR_LEN) != 0;
 }
 
 static esp_err_t start_advertising(void)
@@ -258,7 +260,8 @@ static esp_err_t start_advertising(void)
     if (manual_disconnect || whitelist_state != WHITELIST_IDLE) {
         return ESP_OK;
     }
-    advertising_parameters.adv_filter_policy = target_address_valid && !target_uses_resolvable_address()
+    advertising_parameters.adv_filter_policy = target_address_valid && !whitelist_failed &&
+                                                   !target_uses_resolvable_address()
                                                    ? ADV_FILTER_ALLOW_SCAN_ANY_CON_WLST
                                                    : ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
     return esp_ble_gap_start_advertising(&advertising_parameters);
@@ -419,13 +422,16 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
             failed = true;
         }
         if (failed) {
-            ESP_LOGW(tag, "Could not apply selected-device filter");
-            target_address_valid = false;
+            ESP_LOGW(tag, "Could not apply selected-device filter; using software filtering");
+            whitelist_failed = true;
         }
         whitelist_state = WHITELIST_IDLE;
         start_advertising();
         break;
     }
+    case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
+        start_advertising();
+        break;
     case ESP_GAP_BLE_READ_RSSI_COMPLETE_EVT:
         peer_rssi = param->read_rssi_cmpl.status == ESP_BT_STATUS_SUCCESS
                         ? param->read_rssi_cmpl.rssi
@@ -878,7 +884,11 @@ esp_err_t remote_connect_device(const uint8_t *address)
                 filter_address_type = bonded[i].bd_addr_type;
                 const esp_ble_pid_keys_t *identity = &bonded[i].bond_key.pid_key;
                 const esp_bd_addr_t empty_address = {0};
-                if ((bonded[i].bond_key.key_mask & ESP_BLE_ID_KEY_MASK) &&
+                if ((bonded[i].bd_addr_type == BLE_ADDR_TYPE_RPA_PUBLIC ||
+                     bonded[i].bd_addr_type == BLE_ADDR_TYPE_RPA_RANDOM ||
+                     (bonded[i].bd_addr_type == BLE_ADDR_TYPE_RANDOM &&
+                      (bonded[i].bd_addr[0] & 0xC0) == 0x40)) &&
+                    (bonded[i].bond_key.key_mask & ESP_BLE_ID_KEY_MASK) &&
                     (identity->addr_type == BLE_ADDR_TYPE_PUBLIC ||
                      identity->addr_type == BLE_ADDR_TYPE_RANDOM) &&
                     memcmp(identity->static_addr, empty_address, ESP_BD_ADDR_LEN) != 0) {
@@ -899,6 +909,7 @@ esp_err_t remote_connect_device(const uint8_t *address)
 
     memcpy(target_address, address, ESP_BD_ADDR_LEN);
     target_address_valid = true;
+    whitelist_failed = false;
     manual_disconnect = false;
     pairing_only = false;
     pairing_failed = false;
